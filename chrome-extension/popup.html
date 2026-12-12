@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0d1220">
+  <meta name="theme-color" content="#f5f7fb">
+  <meta name="color-scheme" content="light">
   <title>Work Hour Calculator</title>
   <link rel="stylesheet" href="popup.css">
 </head>
@@ -29,7 +30,7 @@
         <small id="remainingHint">Until your target</small>
       </article>
       <article class="metric">
-        <span>Estimated exit</span>
+        <span id="exitLabel">Estimated exit</span>
         <strong id="exitValue">—</strong>
         <small id="exitHint">Enter a start time</small>
       </article>
@@ -37,13 +38,18 @@
 
     <section id="viewPanel" class="tab-panel" role="tabpanel" aria-labelledby="viewTab" tabindex="0">
       <article class="panel keka-panel">
-        <div class="keka-clock-in">
-          <span>Clock-in from Keka</span>
-          <strong id="kekaClockInValue">—</strong>
+        <div class="keka-times">
+          <div class="keka-time">
+            <span>Clock-in</span>
+            <strong id="kekaClockInValue">—</strong>
+          </div>
+          <div class="keka-time">
+            <span>Clock-out</span>
+            <strong id="kekaClockOutValue">—</strong>
+          </div>
         </div>
         <p id="kekaStatus" class="help keka-status" role="status" aria-live="polite">Connect to Keka to fetch attendance automatically.</p>
         <button id="fetchKekaBtn" class="button secondary keka-button" type="button">Connect / refresh Keka</button>
-        <p class="help">Read-only Keka data. The work target comes from Custom; elapsed work and breaks use Keka punch data when available.</p>
       </article>
     </section>
 
@@ -108,7 +114,7 @@
     <section class="panel">
       <div class="section-title">
         <h2>Breaks</h2>
-        <strong id="breakTotal" class="break-total">00:00</strong>
+        <strong id="breakTotal" class="break-total">0h 00m</strong>
       </div>
       <div class="break-presets" aria-label="Add a break">
         <button class="preset" data-break="10" type="button">+10m</button>
@@ -140,7 +146,7 @@
       <a class="linkedin-link" href="https://linkedin.com/in/arshanmansuri" target="_blank" rel="noopener noreferrer" aria-label="AR$N on LinkedIn">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.9 8.6A1.9 1.9 0 1 1 6.9 4.8a1.9 1.9 0 0 1 0 3.8ZM5.1 9.9h3.6v9.6H5.1V9.9Zm5.8 0h3.5v1.3h.1c.5-.9 1.7-1.9 3.5-1.9 3.7 0 4.4 2.4 4.4 5.5v5.7h-3.6v-5.3c0-1.3 0-3-1.8-3s-2.1 1.4-2.1 2.9v5.4H10.9V9.9Z"/></svg>
       </a>
-      <a class="website-link" href="https://ionxtech.com" target="_blank" rel="noopener noreferrer">ionXtech</a>
+      <a class="website-link" href="https://ionxtech.in" target="_blank" rel="noopener noreferrer">ionXtech</a>
     </footer>
     <nav class="tab-navigation" role="tablist" aria-label="Calculator mode">
       <button id="viewTab" class="tab-button active" type="button" role="tab" aria-selected="true" aria-controls="viewPanel" tabindex="0">Live</button>

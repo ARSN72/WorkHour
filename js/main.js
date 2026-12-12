@@ -6,6 +6,7 @@ import { renderClock } from "./modules/clock.js";
 import { addBreak, renderBreaks } from "./modules/breaks.js";
 import { renderHistory, exportCSV } from "./modules/history.js";
 import { applyTheme } from "./modules/theme.js?v=7";
+import { startKekaPanel, renderKekaPanel } from "./modules/keka-panel.js";
 
 let activeDate = todayISO();
 let activeDay = null;
@@ -66,7 +67,10 @@ function renderAll() {
 
   $("elapsedValue").textContent = fmt(result.netSec);
   $("remainingValue").textContent = fmt(result.remainingSec);
-  $("exitValue").textContent = result.estimatedExitMin === null ? "—" : formatClock(result.estimatedExitMin, activeDay.date);
+  $("exitLabel").textContent = result.completed ? "Clock-out" : "Estimated exit";
+  $("exitValue").textContent = result.completed
+    ? formatClock(result.endMin, activeDay.date)
+    : result.estimatedExitMin === null ? "—" : formatClock(result.estimatedExitMin, activeDay.date);
   $("exitHint").textContent = result.completed ? "Actual end time entered" : result.hasStart ? "Estimate assumes no additional breaks" : "Enter a start time";
   $("elapsedHint").textContent = result.hasStart
     ? `${fmt(result.rawElapsedSec)} elapsed − ${fmt(result.breakMin * 60)} break`
@@ -115,6 +119,14 @@ function renderAll() {
     confirmReset: $("confirmReset").checked
   });
   renderHistory(loadDateFromHistory);
+  renderKekaPanel(todayTargetMinutes());
+}
+
+// The Keka panel always uses today's target, whichever date the form is showing.
+function todayTargetMinutes() {
+  const today = todayISO();
+  const day = activeDay && activeDate === today ? activeDay : repository.getDay(today);
+  return targetMinutes(day || { target: repository.settings().target || "8", customHours: 8, customMinutes: 0, halfDay: "full" });
 }
 
 function loadDateFromHistory(date) {
@@ -220,6 +232,7 @@ function init() {
   applyTheme();
   bindEvents();
   loadDate(todayISO(), false);
+  startKekaPanel(todayTargetMinutes);
   renderClock();
   tickHandle = window.setInterval(() => {
     renderClock();

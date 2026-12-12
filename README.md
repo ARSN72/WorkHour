@@ -98,7 +98,7 @@ The browser version does not provide a Windows tray widget; use the desktop app 
 
 ## Load the Chrome extension
 
-The Chrome extension opens a compact work tracker from the browser toolbar. Its files are grouped in `chrome-extension/`, separate from the website and Electron desktop app. The popup shows elapsed work, remaining time, and estimated exit at the top, with **Live** and **Custom** navigation at the bottom. **Live** refreshes from Keka when a Keka page loads or refreshes and shows today's clock-in, worked time, breaks, and estimated exit. When Keka provides punch details, elapsed work excludes breaks and the exit estimate adds the recorded breaks to the configured target; without punch details, the popup labels break data unavailable. The daily work target is configured in **Custom** and supports the available preset, custom-hour, and half-day options. Keka data is read-only and does not change Custom records. The toolbar badge shows green **IN** while clocked in, alternating every 30 seconds with the estimated exit in 24-hour `HHMM` format; the full exit time is also available in the icon tooltip. It shows red **OUT** after a confirmed clock-out and clears when attendance status is unknown or a fetch fails. History browsing, CSV export, and advanced settings are not included in the popup.
+The Chrome extension opens a compact work tracker from the browser toolbar. Its files are grouped in `chrome-extension/`, separate from the website and Electron desktop app. The popup shows elapsed work, remaining time, and estimated exit at the top, with **Live** and **Custom** navigation at the bottom. **Live** refreshes from Keka when a Keka page loads or refreshes and shows today's clock-in, worked time, breaks, and estimated exit. When Keka provides punch details, elapsed work excludes breaks and the exit estimate adds the recorded breaks to the configured target; without punch details, the popup labels break data unavailable. The daily work target is configured in **Custom** and supports the available preset, custom-hour, and half-day options. Keka data is read-only and does not change Custom records. The toolbar badge shows green **IN** while clocked in, alternating every 30 seconds with the estimated exit in 24-hour `HH:MM` format; the full exit time is also available in the icon tooltip. It shows red **OUT** after a confirmed clock-out and clears when attendance status is unknown or a fetch fails. History browsing, CSV export, and advanced settings are not included in the popup.
 
 1. Open `chrome://extensions` in Chrome.
 2. Turn on **Developer mode**.
@@ -107,7 +107,16 @@ The Chrome extension opens a compact work tracker from the browser toolbar. Its 
 
 Reload the extension from `chrome://extensions` after updating its files. Open the popup from the pinned Chrome toolbar icon; do not open `popup.html` through a local web server, because Chrome extension APIs such as local storage are available only in the installed extension context. Keka access is optional: in **Live**, click **Connect / refresh Keka** once and allow Chrome's request to read `walkover.keka.com`. The extension calls Keka's attendance endpoint from the signed-in Keka page, using its current browser session and access token; tokens and cookies are never saved by the extension. Once access is granted, Keka page loads and refreshes update the Live panel automatically. If asked, sign in to Keka and refresh attendance again. Keka data does not change Custom data. The extension's own records are stored locally and are separate from the website and Windows desktop app; they do not sync between devices.
 
-The extension folder is self-contained so Chrome can load it independently. Its `js/modules/` folder contains the shared date/time, calculation, and storage modules used by the popup; keep these copies aligned with the corresponding files in the project-level `js/modules/` folder when changing shared behavior.
+### Sharing Keka attendance with the website and desktop app
+
+The extension is the only part that reads Keka. It shares its latest successful reading for today, read-only:
+
+- **Website:** on `https://work-hours.ionxtech.in` (and local previews at `http://localhost:8000`), the extension passes the reading to the page, which shows a **Live from Keka** panel with clock-in, clock-out or estimated exit, worked time, remaining time, and breaks. The website still cannot reach Keka by itself.
+- **Desktop app:** the extension sends the reading to the running app at `http://127.0.0.1:47615` whenever it changes and every 5 minutes. The widget then shows Keka figures (marked **· Keka**). The app keeps the last reading for today if Chrome is closed.
+
+When no Keka reading is shared (extension not installed, Chrome closed, or not clocked in yet), the panel is hidden and the website and widget use their own calculator records. The work target always comes from today's record in that app. Keka data never changes saved days.
+
+The extension folder is self-contained so Chrome can load it independently. Its `js/modules/` folder contains the shared date/time, calculation, storage, and Keka summary (`keka.js`) modules used by the popup and service worker; keep these copies aligned with the corresponding files in the project-level `js/modules/` folder when changing shared behavior.
 
 ## Project structure
 
@@ -126,18 +135,23 @@ shiftmate/
 │       ├── clock.js
 │       ├── breaks.js
 │       ├── history.js
-│       └── theme.js
+│       ├── theme.js
+│       ├── keka.js
+│       ├── keka-bridge.js
+│       └── keka-panel.js
 ├── chrome-extension/
 │   ├── manifest.json
 │   ├── popup.html
 │   ├── popup.css
 │   ├── popup.js
 │   ├── service-worker.js
+│   ├── website-bridge.js
 │   └── js/
 │       └── modules/
 │           ├── date-time.js
 │           ├── storage.js
-│           └── calculator.js
+│           ├── calculator.js
+│           └── keka.js
 ├── desktop/
 │   ├── main.cjs
 │   ├── preload.cjs
@@ -173,5 +187,6 @@ shiftmate/
 - Records are stored locally in browser storage and do not sync between devices. The desktop app, regular browser version, and Chrome extension have separate storage.
 - Browser storage can be cleared. The browser app can export CSV; the Chrome popup does not yet include export, so its records have no built-in backup.
 - This is a personal calculator, not an official attendance system. Confirm attendance and company policy separately.
-- GitHub Pages cannot access a private Keka session or API. The Keka link opens its attendance page; clock-out must be confirmed there by the user.
-- The desktop widget displays the saved work summary but does not control Keka or interact with other applications.
+- The website cannot access a Keka session or API by itself; Keka figures appear only when the Chrome extension shares them. The Keka link opens its attendance page; clock-out must be confirmed there by the user.
+- The desktop widget shows Keka attendance shared by the Chrome extension, or the saved work summary otherwise. It does not control Keka or interact with other applications.
+- The desktop app uses the fixed local address `127.0.0.1:47615` so its saved records persist between launches. Only one copy runs at a time; if another program uses that port, the app shows an error at startup.

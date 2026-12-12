@@ -26,3 +26,4 @@ body{background:transparent;color:#edf1fa;font-family:Segoe UI,Arial,sans-serif}
 .spotlight-value{margin:7px 0 3px;color:#ff454b;font-size:28px;line-height:1.1;font-variant-numeric:tabular-nums;text-shadow:0 0 12px rgba(255,48,56,.38)}
 .spotlight-detail{color:#9aa6bd;font-size:10px}
 .spotlight-active .stats-grid{visibility:hidden}
+.widget-source{color:#74dfae;text-transform:uppercase}

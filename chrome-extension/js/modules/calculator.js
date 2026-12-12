@@ -29,8 +29,9 @@ export function calculate(day, settings, now = new Date()) {
       const startAt = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate(), Math.floor(start / 60), start % 60).getTime();
       const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
       const dayAt = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate()).getTime();
+      const nextMidnight = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + 1).getTime();
       // A forgotten, unfinished past-day record is frozen at midnight after that date.
-      const effectiveNow = today > dayAt ? startAt + 86400000 : now.getTime();
+      const effectiveNow = today > dayAt ? nextMidnight : now.getTime();
       rawElapsedSec = Math.max(0, Math.floor((effectiveNow - startAt) / 1000));
     }
   }

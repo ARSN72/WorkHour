@@ -5,6 +5,12 @@ const path = require("node:path");
 
 const appRoot = app.getAppPath();
 const preferencesPath = path.join(app.getPath("userData"), "desktop-preferences.json");
+const kekaAttendancePath = path.join(app.getPath("userData"), "keka-attendance.json");
+// A fixed address keeps saved records between launches (browser storage is tied to the exact address,
+// including the port) and lets the Chrome extension share Keka attendance with the app.
+const APP_PORT = 47615;
+const KEKA_ENDPOINT = "/api/keka-attendance";
+const MAX_KEKA_BODY_BYTES = 64 * 1024;
 const DEFAULT_PREFERENCES = { widgetEnabled: true, alwaysOnTop: true };
 const mimeTypes = {
   ".css": "text/css; charset=utf-8",
@@ -26,6 +32,7 @@ let quitting = false;
 let preferences = { ...DEFAULT_PREFERENCES };
 let popupTimer;
 let popupHideTimer;
+let kekaAttendance = null;
 
 function loadPreferences() {
   try {
@@ -43,6 +50,94 @@ function savePreferences() {
     console.error("Could not save desktop widget preferences:", error);
     throw error;
   }
+}
+
+function sanitizeKekaAttendance(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw.date) || !hhmm.test(raw.clockIn) || typeof raw.clockedIn !== "boolean") return null;
+  const finite = value => (Number.isFinite(value) ? value : undefined);
+  const punches = Array.isArray(raw.punches)
+    ? raw.punches.slice(0, 200)
+      .filter(punch => punch && Number.isInteger(punch.seconds) && punch.seconds >= 0 && punch.seconds < 86400
+        && (punch.type === "in" || punch.type === "out"))
+      .map(punch => ({ seconds: punch.seconds, type: punch.type }))
+    : [];
+  return {
+    date: raw.date,
+    clockIn: raw.clockIn,
+    clockOut: hhmm.test(raw.clockOut) ? raw.clockOut : "",
+    clockedIn: raw.clockedIn,
+    punches,
+    fetchedAt: finite(raw.fetchedAt),
+    workedSeconds: finite(raw.workedSeconds),
+    breakSeconds: finite(raw.breakSeconds),
+    error: ""
+  };
+}
+
+function loadKekaAttendance() {
+  try {
+    kekaAttendance = sanitizeKekaAttendance(JSON.parse(fs.readFileSync(kekaAttendancePath, "utf8")));
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("Could not read saved Keka attendance:", error);
+  }
+}
+
+function setKekaAttendance(record) {
+  kekaAttendance = record;
+  try {
+    fs.mkdirSync(path.dirname(kekaAttendancePath), { recursive: true });
+    fs.writeFileSync(kekaAttendancePath, JSON.stringify(record, null, 2));
+  } catch (error) {
+    console.error("Could not save Keka attendance:", error);
+  }
+  for (const target of [widgetWindow, calculatorWindow]) {
+    if (target && !target.isDestroyed()) target.webContents.send("keka:update", record);
+  }
+}
+
+// Accepts attendance only from the Work Hour Calculator Chrome extension (or another program on this computer).
+// Web pages cannot send the custom header without a CORS preflight, which this server never approves.
+function handleKekaUpload(request, response) {
+  const origin = request.headers.origin;
+  if (request.headers["x-work-hour-extension"] !== "1" || (origin && !origin.startsWith("chrome-extension://"))) {
+    response.writeHead(403).end();
+    return;
+  }
+  if (!/^application\/json\b/i.test(request.headers["content-type"] || "")) {
+    response.writeHead(415).end();
+    return;
+  }
+  let size = 0;
+  const chunks = [];
+  let rejected = false;
+  request.on("data", chunk => {
+    if (rejected) return;
+    size += chunk.length;
+    if (size > MAX_KEKA_BODY_BYTES) {
+      rejected = true;
+      response.writeHead(413).end();
+      request.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  request.on("end", () => {
+    if (rejected) return;
+    let record;
+    try {
+      record = sanitizeKekaAttendance(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    } catch {
+      record = null;
+    }
+    if (!record) {
+      response.writeHead(400).end();
+      return;
+    }
+    setKekaAttendance(record);
+    response.writeHead(204).end();
+  });
 }
 
 function refreshTrayMenu() {
@@ -132,6 +227,10 @@ function configureAlwaysOnTop(enabled) {
 function createLocalServer() {
   return new Promise((resolve, reject) => {
     localServer = http.createServer((request, response) => {
+      if (request.method === "POST" && request.url === KEKA_ENDPOINT) {
+        handleKekaUpload(request, response);
+        return;
+      }
       if (request.method !== "GET" && request.method !== "HEAD") {
         response.writeHead(405, { Allow: "GET, HEAD" }).end();
         return;
@@ -171,8 +270,12 @@ function createLocalServer() {
       });
     });
 
-    localServer.once("error", reject);
-    localServer.listen(0, "127.0.0.1", () => {
+    localServer.once("error", error => {
+      reject(error.code === "EADDRINUSE"
+        ? new Error(`Port ${APP_PORT} on this computer is already in use by another program. Close it and start Work Hour Calculator again.`)
+        : error);
+    });
+    localServer.listen(APP_PORT, "127.0.0.1", () => {
       const address = localServer.address();
       appUrl = `http://127.0.0.1:${address.port}`;
       resolve();
@@ -285,6 +388,7 @@ function createTray() {
 ipcMain.on("widget:hide", hideWidget);
 ipcMain.on("widget:open-calculator", openCalculator);
 ipcMain.handle("widget:get-state", () => ({ ...preferences }));
+ipcMain.handle("keka:get", () => kekaAttendance);
 ipcMain.handle("widget:set-enabled", (_event, enabled) => configureWidgetEnabled(enabled));
 ipcMain.handle("widget:set-always-on-top", (_event, enabled) => configureAlwaysOnTop(enabled));
 
@@ -295,8 +399,21 @@ app.on("before-quit", () => {
   localServer?.close();
 });
 
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  // Another copy is already running and owns the fixed address; it shows its widget instead.
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (preferences.widgetEnabled) showWidgetManually();
+    else openCalculator();
+  });
+}
+
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   loadPreferences();
+  loadKekaAttendance();
   await createLocalServer();
   createWidget();
   createTray();

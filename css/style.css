@@ -32,3 +32,9 @@ body.dark .clock-card{background:transparent}
 .clock-segment.is-on{fill:#ff3038;filter:drop-shadow(0 0 3px #ff2028) drop-shadow(0 0 8px rgba(255,30,40,.95))}
 .clock-colon i{background:#ff3038;box-shadow:0 0 4px #ff2028,0 0 10px rgba(255,30,40,.95)}
 .clock-card .muted-label,.clock-date{color:var(--muted)}
+.keka-live{margin:0 0 18px}
+.keka-live .section-heading{margin-bottom:16px}
+.keka-live-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+.keka-live-stat{min-width:0;padding:13px 15px;background:var(--soft);border:1px solid var(--border);border-radius:12px}
+.keka-live-stat strong{display:block;margin-top:4px;font-size:clamp(17px,1.7vw,22px);font-weight:750;letter-spacing:-.4px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:780px){.keka-live-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.keka-live-stat:first-child{grid-column:1/-1}}

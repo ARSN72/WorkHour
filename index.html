@@ -7,7 +7,7 @@
   <meta name="description" content="A private, local-first work time calculator with shift countdown, breaks, overtime, and daily history.">
   <title>Work Hour Calculator</title>
   <link rel="manifest" href="manifest.json">
-  <link rel="stylesheet" href="css/style.css?v=11">
+  <link rel="stylesheet" href="css/style.css?v=12">
 </head>
 <body class="dark">
   <div class="app-shell">
@@ -39,7 +39,7 @@
           <div id="remainingHint" class="metric-hint">Until your work target is reached</div>
         </article>
         <article class="metric-card panel">
-          <div class="metric-heading"><span class="metric-icon green">↗</span><span>Estimated exit</span></div>
+          <div class="metric-heading"><span class="metric-icon green">↗</span><span id="exitLabel">Estimated exit</span></div>
           <div id="exitValue" class="metric-value">—</div>
           <div id="exitHint" class="metric-hint">Based on current settings</div>
           <div id="overtimeHint" class="metric-hint">Overtime: 00:00:00</div>
@@ -49,6 +49,21 @@
           <div id="breakTakenValue" class="metric-value">00:00</div>
           <div id="breakTakenHint" class="metric-hint">Total break time recorded</div>
         </article>
+      </section>
+
+      <section id="kekaLivePanel" class="panel section-panel keka-live hidden" aria-label="Today's attendance from Keka">
+        <div class="section-heading">
+          <div><span class="section-kicker">LIVE FROM KEKA</span><h2>Today's attendance</h2></div>
+          <span id="kekaLiveStatus" class="status-pill status-idle">—</span>
+        </div>
+        <div class="keka-live-grid">
+          <div class="keka-live-stat"><span class="muted-label">Clock-in</span><strong id="kekaLiveIn">—</strong></div>
+          <div class="keka-live-stat"><span id="kekaLiveOutLabel" class="muted-label">Estimated exit</span><strong id="kekaLiveOut">—</strong></div>
+          <div class="keka-live-stat"><span class="muted-label">Worked</span><strong id="kekaLiveWorked">—</strong></div>
+          <div class="keka-live-stat"><span class="muted-label">Remaining</span><strong id="kekaLiveRemaining">—</strong></div>
+          <div class="keka-live-stat"><span class="muted-label">Breaks</span><strong id="kekaLiveBreaks">—</strong></div>
+        </div>
+        <p id="kekaLiveHint" class="help-text"></p>
       </section>
 
       <section class="content-grid">
@@ -160,6 +175,6 @@
     </main>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="js/main.js?v=11"></script>
+  <script type="module" src="js/main.js?v=12"></script>
 </body>
 </html>

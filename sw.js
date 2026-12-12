@@ -1,9 +1,9 @@
-const CACHE_NAME = "shiftmate-static-v13";
+const CACHE_NAME = "shiftmate-static-v14";
 const ASSETS = [
   "./",
   "./index.html",
-  "./css/style.css?v=11",
-  "./js/main.js?v=11",
+  "./css/style.css?v=12",
+  "./js/main.js?v=12",
   "./js/modules/date-time.js",
   "./js/modules/storage.js",
   "./js/modules/calculator.js",
@@ -12,6 +12,9 @@ const ASSETS = [
   "./js/modules/breaks.js",
   "./js/modules/history.js",
   "./js/modules/theme.js",
+  "./js/modules/keka.js",
+  "./js/modules/keka-bridge.js",
+  "./js/modules/keka-panel.js",
   "./manifest.json"
 ];
 
@@ -31,4 +34,4 @@ self.addEventListener("fetch", event => {
     }
     return response;
   }).catch(() => caches.match("./index.html"))));
-});
+});

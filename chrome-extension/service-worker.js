@@ -1,44 +1,62 @@
+import { summarizeAttendance, estimatedExitMinute } from "./js/modules/keka.js";
+
 const KEKA_ORIGIN = "https://walkover.keka.com";
 const KEKA_ATTENDANCE_URL = `${KEKA_ORIGIN}/#/me/attendance/logs`;
 const KEKA_PERMISSION = { origins: [`${KEKA_ORIGIN}/*`] };
 const AUTO_FETCH_DELAY_MS = 1200;
 const BADGE_ALARM = "attendance-badge-toggle";
+const DEFAULT_TARGET_MINUTES = 480;
 const activeTabFetches = new Map();
 let showEstimatedExit = false;
 
-function badgeEstimate(record, policy) {
-  const [hours, minutes] = String(record.clockIn).split(":").map(Number);
-  if (!Number.isFinite(hours) || !Number.isFinite(minutes)) return null;
-  const targetMinutes = policy?.date === record.date && Number.isFinite(policy.targetMinutes)
+function localDateKey(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function policyTarget(record, policy) {
+  return policy?.date === record?.date && Number.isFinite(policy?.targetMinutes)
     ? Math.max(0, policy.targetMinutes)
-    : 480;
-  const breakMinutes = Number.isFinite(record.breakSeconds) ? record.breakSeconds / 60 : 0;
-  return hours * 60 + minutes + targetMinutes + breakMinutes;
+    : DEFAULT_TARGET_MINUTES;
+}
+
+function badgeEstimate(record, policy) {
+  const summary = summarizeAttendance(record);
+  if (!summary?.clockedIn) return null;
+  return estimatedExitMinute(summary, policyTarget(record, policy));
+}
+
+function minuteOfDay(totalMinutes) {
+  // Round up so an estimate never suggests leaving before the target is met.
+  return ((Math.ceil(totalMinutes - 1e-9) % 1440) + 1440) % 1440;
 }
 
 function formatBadgeTime(totalMinutes) {
-  const minute = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
-  return `${String(Math.floor(minute / 60)).padStart(2, "0")}${String(minute % 60).padStart(2, "0")}`;
+  const minute = minuteOfDay(totalMinutes);
+  return `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`;
 }
 
 function formatTitleTime(totalMinutes) {
-  const minute = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+  const minute = minuteOfDay(totalMinutes);
   const date = new Date();
   date.setHours(Math.floor(minute / 60), minute % 60, 0, 0);
   return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 }
 
+async function clearBadge() {
+  await chrome.alarms.clear(BADGE_ALARM);
+  await chrome.action.setBadgeText({ text: "" });
+  await chrome.action.setTitle({ title: "Work Hour Calculator" });
+}
+
 async function updateActionBadge(record, policy) {
-  if (record?.date !== localDateKey() || record.error || !record.clockIn
-    || typeof record.clockedIn !== "boolean") {
-    await chrome.alarms.clear(BADGE_ALARM);
-    await chrome.action.setBadgeText({ text: "" });
-    await chrome.action.setTitle({ title: "Work Hour Calculator" });
+  const summary = record?.date === localDateKey() ? summarizeAttendance(record) : null;
+  if (!summary) {
+    await clearBadge();
     return;
   }
 
-  if (record.clockedIn) {
-    const estimatedExit = badgeEstimate(record, policy);
+  if (summary.clockedIn) {
+    const estimatedExit = estimatedExitMinute(summary, policyTarget(record, policy));
     showEstimatedExit = false;
     await chrome.action.setBadgeBackgroundColor({ color: "#198754" });
     await chrome.action.setBadgeText({ text: "IN" });
@@ -47,18 +65,19 @@ async function updateActionBadge(record, policy) {
         ? "Clocked in"
         : `Clocked in · estimated exit ${formatTitleTime(estimatedExit)}`
     });
-    if (estimatedExit === null) {
-      await chrome.alarms.clear(BADGE_ALARM);
-    } else {
-      await chrome.alarms.create(BADGE_ALARM, { periodInMinutes: 0.5 });
-    }
+    if (estimatedExit === null) await chrome.alarms.clear(BADGE_ALARM);
+    else await chrome.alarms.create(BADGE_ALARM, { periodInMinutes: 0.5 });
     return;
   }
 
   await chrome.alarms.clear(BADGE_ALARM);
   await chrome.action.setBadgeBackgroundColor({ color: "#d93025" });
   await chrome.action.setBadgeText({ text: "OUT" });
-  await chrome.action.setTitle({ title: "Clocked out" });
+  await chrome.action.setTitle({
+    title: summary.clockOutSec === null
+      ? "Clocked out"
+      : `Clocked out at ${formatTitleTime(Math.floor(summary.clockOutSec / 60))}`
+  });
 }
 
 async function refreshActionBadge() {
@@ -69,12 +88,62 @@ async function refreshActionBadge() {
   await updateActionBadge(lastKekaClockInFetch, liveWorkPolicy);
 }
 
+// Shares the latest successful Keka reading with the Work Hour Calculator desktop app, if it is running.
+// The app listens only on this computer (127.0.0.1); when it is closed the request simply fails.
+const DESKTOP_ENDPOINT = "http://127.0.0.1:47615/api/keka-attendance";
+const DESKTOP_SYNC_ALARM = "desktop-sync";
+
+function shareableRecord(record) {
+  if (!record || record.error || !record.clockIn || typeof record.clockedIn !== "boolean") return null;
+  return {
+    date: record.date,
+    clockIn: record.clockIn,
+    clockOut: record.clockOut || "",
+    clockedIn: record.clockedIn,
+    punches: Array.isArray(record.punches) ? record.punches : [],
+    fetchedAt: record.fetchedAt,
+    workedSeconds: record.workedSeconds,
+    breakSeconds: record.breakSeconds
+  };
+}
+
+async function shareWithDesktopApp() {
+  const { lastKekaClockInFetch } = await chrome.storage.local.get("lastKekaClockInFetch");
+  const record = shareableRecord(lastKekaClockInFetch);
+  if (!record || record.date !== localDateKey()) return;
+  try {
+    await fetch(DESKTOP_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Work-Hour-Extension": "1" },
+      body: JSON.stringify(record),
+      cache: "no-store"
+    });
+  } catch {
+    // Desktop app not running.
+  }
+}
+
+async function ensureDesktopSyncAlarm() {
+  // Re-creating an alarm resets its timer, so only create it when missing.
+  if (!await chrome.alarms.get(DESKTOP_SYNC_ALARM)) {
+    await chrome.alarms.create(DESKTOP_SYNC_ALARM, { periodInMinutes: 5 });
+  }
+}
+
+ensureDesktopSyncAlarm().catch(error => console.error("Could not schedule desktop app sync:", error));
+
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === DESKTOP_SYNC_ALARM) {
+    shareWithDesktopApp().catch(error => console.error("Could not share attendance with the desktop app:", error));
+  }
+});
+
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name !== BADGE_ALARM) return;
   chrome.storage.local.get(["lastKekaClockInFetch", "liveWorkPolicy"]).then(async values => {
     const record = values.lastKekaClockInFetch;
-    const estimate = record?.clockedIn ? badgeEstimate(record, values.liveWorkPolicy) : null;
-    if (record?.date !== localDateKey() || record.error || estimate === null) {
+    const estimate = record?.date === localDateKey() ? badgeEstimate(record, values.liveWorkPolicy) : null;
+    if (estimate === null) {
       await updateActionBadge(record, values.liveWorkPolicy);
       return;
     }
@@ -88,13 +157,18 @@ chrome.alarms.onAlarm.addListener(alarm => {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local" || (!changes.lastKekaClockInFetch && !changes.liveWorkPolicy)) return;
   refreshActionBadge().catch(error => console.error("Could not refresh the attendance toolbar badge:", error));
+  if (changes.lastKekaClockInFetch) {
+    shareWithDesktopApp().catch(error => console.error("Could not share attendance with the desktop app:", error));
+  }
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  shareWithDesktopApp().catch(error => console.error("Could not share attendance with the desktop app:", error));
   refreshActionBadge().catch(error => console.error("Could not restore the attendance toolbar badge:", error));
 });
 
 chrome.runtime.onInstalled.addListener(() => {
+  shareWithDesktopApp().catch(error => console.error("Could not share attendance with the desktop app:", error));
   refreshActionBadge().catch(error => console.error("Could not initialize the attendance toolbar badge:", error));
 });
 
@@ -138,11 +212,12 @@ function waitForTab(tabId, timeoutMs = 20000) {
   });
 }
 
-async function getAttendanceTab() {
+async function getAttendanceTab(allowCreate) {
   const tabs = await chrome.tabs.query({ url: `${KEKA_ORIGIN}/*` });
-  const attendanceTab = tabs.find(tab => /\/#\/me\/attendance\/logs/i.test(tab.url || ""));
-  if (attendanceTab) return waitForTab(attendanceTab.id);
-
+  // Any signed-in Keka page can call the attendance API; prefer the attendance logs page.
+  const existing = tabs.find(tab => /\/#\/me\/attendance\/logs/i.test(tab.url || "")) || tabs[0];
+  if (existing) return waitForTab(existing.id);
+  if (!allowCreate) return null;
   const created = await chrome.tabs.create({ url: KEKA_ATTENDANCE_URL, active: false });
   return waitForTab(created.id);
 }
@@ -166,40 +241,39 @@ async function fetchAttendanceFromTab(tabId, date, startupDelayMs = 0) {
   return fetchPromise;
 }
 
-async function readAttendance(date) {
-  const tab = await getAttendanceTab();
-  return fetchAttendanceFromTab(tab.id, date);
+async function saveSuccess(date, attendance) {
+  const record = { ...attendance, date, fetchedAt: Date.now(), error: "" };
+  await chrome.storage.local.set({ lastKekaClockInFetch: record });
+  return record;
 }
 
-function localDateKey() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+// A failed refresh never replaces attendance that was already read successfully today.
+async function saveFailure(date, message) {
+  const { lastKekaClockInFetch: previous } = await chrome.storage.local.get("lastKekaClockInFetch");
+  if (previous?.date === date && !previous.error && previous.clockIn) return { kept: true };
+  await chrome.storage.local.set({
+    lastKekaClockInFetch: { date, clockIn: "", fetchedAt: Date.now(), error: message }
+  });
+  return { kept: false };
 }
 
 function scheduleAutomaticAttendanceFetch(tabId) {
   (async () => {
+    const date = localDateKey();
     let lastError;
     for (const delay of [AUTO_FETCH_DELAY_MS, 1500, 3000]) {
       try {
-        const attendance = await fetchAttendanceFromTab(tabId, localDateKey(), delay);
-        await chrome.storage.local.set({
-          lastKekaClockInFetch: { ...attendance, date: localDateKey(), fetchedAt: Date.now(), error: "" }
-        });
+        const attendance = await fetchAttendanceFromTab(tabId, date, delay);
+        await saveSuccess(date, attendance);
         return;
       } catch (error) {
         lastError = error;
       }
     }
-    const result = {
-      date: localDateKey(),
-      clockIn: "",
-      fetchedAt: Date.now(),
-      error: lastError instanceof Error ? lastError.message : "Could not read Keka attendance."
-    };
     try {
-      await chrome.storage.local.set({ lastKekaClockInFetch: result });
+      await saveFailure(date, lastError instanceof Error ? lastError.message : "Could not read Keka attendance.");
     } catch (storageError) {
-      console.error("Could not save automatically fetched Keka attendance:", storageError);
+      console.error("Could not save the Keka attendance error:", storageError);
     }
   })().catch(error => console.error("Could not automatically refresh Keka attendance:", error));
 }
@@ -219,39 +293,42 @@ chrome.tabs.onRemoved.addListener(tabId => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== "fetch-keka-clock-in" || !/^\d{4}-\d{2}-\d{2}$/.test(message.date || "")) return false;
   (async () => {
-    let result;
     try {
-      const attendance = await withTimeout(
-        readAttendance(message.date),
-        38000,
-        "Keka did not respond in time. Keep Keka open, then try refreshing again."
-      );
-      result = { date: message.date, ...attendance, fetchedAt: Date.now(), error: "" };
+      const attendance = await withTimeout((async () => {
+        const tab = await getAttendanceTab(message.openTab !== false);
+        return tab ? fetchAttendanceFromTab(tab.id, message.date) : null;
+      })(), 38000, "Keka did not respond in time. Keep Keka open, then try refreshing again.");
+      if (!attendance) {
+        // Popup opened without a Keka tab: keep the saved result and do not open a tab.
+        sendResponse({ ok: false, skipped: true, date: message.date, error: "" });
+        return;
+      }
+      let result;
       try {
-        await chrome.storage.local.set({ lastKekaClockInFetch: result });
+        result = await saveSuccess(message.date, attendance);
       } catch (error) {
-        console.error("Could not save the fetched Keka clock-in:", error);
-        result.warning = "Clock-in was read from Keka but could not be saved locally.";
+        console.error("Could not save the fetched Keka attendance:", error);
+        result = {
+          ...attendance, date: message.date, fetchedAt: Date.now(), error: "",
+          warning: "Attendance was read from Keka but could not be saved locally."
+        };
       }
       sendResponse({ ok: true, ...result });
     } catch (error) {
-      result = {
-        date: message.date,
-        clockIn: "",
-        fetchedAt: Date.now(),
-        error: error instanceof Error ? error.message : "Could not read the Keka attendance page."
-      };
+      const text = error instanceof Error ? error.message : "Could not read the Keka attendance page.";
+      let kept = false;
       try {
-        await chrome.storage.local.set({ lastKekaClockInFetch: result });
+        kept = (await saveFailure(message.date, text)).kept;
       } catch (storageError) {
         console.error("Could not save the Keka fetch error:", storageError);
       }
-      sendResponse({ ok: false, ...result });
+      sendResponse({ ok: false, kept, date: message.date, clockIn: "", fetchedAt: Date.now(), error: text });
     }
   })();
   return true;
 });
 
+// Runs inside the Keka page (MAIN world), so it must stay self-contained.
 async function fetchKekaClockInFromPage(dateKey, startupDelayMs = 0) {
   if (startupDelayMs > 0) await new Promise(resolve => setTimeout(resolve, startupDelayMs));
   const endpoint = `${location.origin}/k/attendance/api/mytime/attendance/attendancedayrequests`;
@@ -334,173 +411,206 @@ async function fetchKekaClockInFromPage(dateKey, startupDelayMs = 0) {
     return { error: "Keka did not return attendance data. Sign in to Keka again and retry." };
   }
 
-  const normalizeDate = value => {
-    if (typeof value !== "string" && typeof value !== "number") return "";
-    const text = String(value);
-    const iso = text.match(/\b(\d{4})-(\d{2})-(\d{2})\b/);
-    if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
-    const parsed = new Date(text);
-    if (Number.isNaN(parsed.getTime())) return "";
-    return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
-  };
-  const toClock = value => {
-    if (typeof value === "number") {
-      const date = new Date(value > 100000000000 ? value : value * 1000);
-      return Number.isNaN(date.getTime()) ? "" : `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-    }
-    if (typeof value !== "string") return "";
-    const text = value.trim();
-    const match = text.match(/\b([01]?\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?(?:\s*([ap])\.?m\.?)?\b/i);
-    if (match) {
-      let hours = Number(match[1]);
-      if (match[3]) {
-        if (hours > 12) return "";
-        hours = hours % 12 + (match[3].toLowerCase() === "p" ? 12 : 0);
-      }
-      return `${String(hours).padStart(2, "0")}:${match[2]}`;
-    }
-    if (!/[T ]\d{2}:\d{2}/.test(text)) return "";
-    const parsed = new Date(text);
-    return Number.isNaN(parsed.getTime()) ? "" : `${String(parsed.getHours()).padStart(2, "0")}:${String(parsed.getMinutes()).padStart(2, "0")}`;
-  };
-  const dateKeys = /^(date|day|attendancedate|punchdate|logdate|workdate|createddate|entrydate|localdate)$/i;
-  const directionKeys = /^(type|direction|status|punchstatus|originalpunchstatus|eventtype|attendanceevent|punchtype)$/i;
+  const pad = value => String(value).padStart(2, "0");
+  const localKey = date => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  const secondsOf = date => date.getHours() * 3600 + date.getMinutes() * 60 + date.getSeconds();
   const normalizeKey = key => String(key).replace(/[_\-\s]/g, "").toLowerCase();
-  const arrayCandidates = [];
-  const walk = (value, ancestors = [], key = "", depth = 0) => {
+
+  // Reads one timestamp: { date: "YYYY-MM-DD", or "" when the value has no date; seconds after local midnight }.
+  const parseMoment = value => {
+    if (typeof value === "number") {
+      if (!Number.isFinite(value) || value < 1e9) return null;
+      const date = new Date(value > 1e11 ? value : value * 1000);
+      return Number.isNaN(date.getTime()) ? null : { date: localKey(date), seconds: secondsOf(date) };
+    }
+    if (typeof value !== "string") return null;
+    const text = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}/.test(text)) {
+      // ISO date-time: the browser applies any Z or ±hh:mm offset and treats a bare value as local time.
+      // .NET can send up to 7 fractional digits; keep 3 so the value always parses.
+      const iso = text.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
+      const date = new Date(iso);
+      return Number.isNaN(date.getTime()) ? null : { date: localKey(date), seconds: secondsOf(date) };
+    }
+    const clock = text.match(/^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?(?:\.\d+)?\s*(?:([ap])\.?\s*m\.?)?$/i);
+    if (clock) {
+      let hours = Number(clock[1]);
+      if (clock[4]) {
+        if (hours < 1 || hours > 12) return null;
+        hours = hours % 12 + (clock[4].toLowerCase() === "p" ? 12 : 0);
+      } else if (hours > 23) {
+        return null;
+      }
+      return { date: "", seconds: hours * 3600 + Number(clock[2]) * 60 + Number(clock[3] || 0) };
+    }
+    if (/\d{1,2}:\d{2}/.test(text) && /\d{4}/.test(text)) {
+      const date = new Date(text);
+      return Number.isNaN(date.getTime()) ? null : { date: localKey(date), seconds: secondsOf(date) };
+    }
+    return null;
+  };
+
+  const parseDateValue = value => {
+    if (typeof value !== "string" && typeof value !== "number") return "";
+    const text = String(value).trim();
+    // A plain date, or a date at midnight with no offset, names the calendar day directly.
+    const plain = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ]00:00(?::00(?:\.0+)?)?)?$/);
+    if (plain) return `${plain[1]}-${plain[2]}-${plain[3]}`;
+    return parseMoment(value)?.date || "";
+  };
+
+  const DATE_KEYS = /^(date|day|attendancedate|punchdate|logdate|workdate|shiftdate)$/;
+  const DIRECTION_KEYS = ["punchstatus", "direction", "punchtype", "type", "eventtype",
+    "attendanceevent", "status", "originalpunchstatus"];
+  const NUMERIC_DIRECTION_KEYS = ["punchstatus", "direction", "punchtype", "originalpunchstatus"];
+  const IN_WORDS = /^(in|clockin|punchin|checkin|firstin|entryin)$/;
+  const OUT_WORDS = /^(out|clockout|punchout|checkout|lastout|entryout|break)$/;
+  const IN_KEY = /(clockin|punchin|checkin|firstin|intime)/;
+  const OUT_KEY = /(clockout|punchout|checkout|lastout|outtime)/;
+  const TIME_KEYS = ["actualtimestamp", "timestamp", "punchtimestamp", "punchtime", "actualtime",
+    "time", "punch", "logtime", "datetime", "entry"];
+  const IGNORED_TIME_KEY = /(created|modified|updated|requested|approved|deleted|expir|server)/;
+
+  const scalarFields = object => Object.entries(object || {})
+    .filter(([, value]) => value === null || typeof value !== "object")
+    .map(([key, value]) => ({ key: normalizeKey(key), value }));
+
+  const dateOf = object => {
+    for (const field of scalarFields(object)) {
+      if (DATE_KEYS.test(field.key)) {
+        const date = parseDateValue(field.value);
+        if (date) return date;
+      }
+    }
+    return "";
+  };
+
+  const directionOf = fields => {
+    for (const name of DIRECTION_KEYS) {
+      const field = fields.find(item => item.key === name);
+      if (!field || field.value === null || field.value === "") continue;
+      if (typeof field.value === "number") {
+        if (NUMERIC_DIRECTION_KEYS.includes(name)) return { numeric: field.value };
+        continue;
+      }
+      const word = String(field.value).toLowerCase().replace(/[^a-z]/g, "");
+      if (IN_WORDS.test(word)) return { type: "in" };
+      if (OUT_WORDS.test(word)) return { type: "out" };
+    }
+    return {};
+  };
+
+  // Each element of a time-entry list is one punch, or one in/out pair.
+  const readEntry = (entry, inheritedDate, depth = 0) => {
+    if (depth > 1 || !entry || typeof entry !== "object" || Array.isArray(entry)) return [];
+    const fields = scalarFields(entry);
+    const entryDate = dateOf(entry) || inheritedDate;
+    const found = [];
+    const keep = (moment, details) => {
+      if (!moment) return;
+      const date = moment.date || entryDate;
+      if (date && date !== dateKey) return; // another day's punch
+      found.push({ seconds: moment.seconds, ...details });
+    };
+
+    const pairFields = fields.filter(field => !IGNORED_TIME_KEY.test(field.key)
+      && (IN_KEY.test(field.key) || OUT_KEY.test(field.key)) && parseMoment(field.value));
+    if (pairFields.length) {
+      for (const field of pairFields) {
+        keep(parseMoment(field.value), { type: OUT_KEY.test(field.key) ? "out" : "in", explicit: true });
+      }
+      return found;
+    }
+
+    let timeField = null;
+    for (const name of TIME_KEYS) {
+      timeField = fields.find(field => field.key === name && parseMoment(field.value));
+      if (timeField) break;
+    }
+    if (!timeField) {
+      timeField = fields.find(field => /(timestamp|time)$/.test(field.key)
+        && !IGNORED_TIME_KEY.test(field.key) && parseMoment(field.value));
+    }
+    if (timeField) {
+      const direction = directionOf(fields);
+      keep(parseMoment(timeField.value), {
+        type: direction.type || null,
+        explicit: Boolean(direction.type),
+        numeric: direction.numeric
+      });
+      return found;
+    }
+
+    // One level of nesting, for example { punch: { timestamp, punchStatus } }.
+    for (const child of Object.values(entry)) {
+      if (child && typeof child === "object" && !Array.isArray(child)) {
+        found.push(...readEntry(child, entryDate, depth + 1));
+      }
+    }
+    return found;
+  };
+
+  const punches = [];
+  const walk = (value, inheritedDate = "", key = "", depth = 0) => {
     if (depth > 10 || value === null || value === undefined) return;
     if (Array.isArray(value)) {
-      if (normalizeKey(key).includes("timeentr") || normalizeKey(key).includes("punch")) {
-        arrayCandidates.push({ key, items: value, ancestors });
+      const name = normalizeKey(key);
+      if (name.includes("timeentr") || name.includes("punch")) {
+        for (const item of value) punches.push(...readEntry(item, inheritedDate));
+        return;
       }
-      for (const item of value) walk(item, ancestors, key, depth + 1);
+      for (const item of value) walk(item, inheritedDate, key, depth + 1);
       return;
     }
     if (typeof value !== "object") return;
-    const nextAncestors = [...ancestors, value];
-    for (const [childKey, child] of Object.entries(value)) walk(child, nextAncestors, childKey, depth + 1);
+    const ownDate = dateOf(value) || inheritedDate;
+    for (const [childKey, child] of Object.entries(value)) walk(child, ownDate, childKey, depth + 1);
   };
   walk(payload);
 
-  const collectEntry = entry => {
-    const fields = [];
-    const search = (value, owner = null, depth = 0) => {
-      if (depth > 5 || value === null || value === undefined) return;
-      if (Array.isArray(value)) {
-        for (const item of value) search(item, owner, depth + 1);
-      } else if (typeof value === "object") {
-        for (const [key, child] of Object.entries(value)) {
-          const field = { key: normalizeKey(key), value: child, owner: value };
-          if (child === null || typeof child !== "object") fields.push(field);
-          search(child, value, depth + 1);
-        }
-      }
-    };
-    search(entry);
-    const dateValues = fields.filter(field => dateKeys.test(field.key)).map(field => normalizeDate(field.value)).filter(Boolean);
-    const dateMatches = dateValues.length === 0 || dateValues.includes(dateKey);
-    if (!dateMatches) return null;
-    const timeFields = fields.filter(field =>
-      /(clockin|punchin|checkin|firstin|entryin|intime|arrival|starttime|breakstart|clockout|punchout|checkout|exit|lastout|breakend|outtime|logout)/.test(field.key)
-      || /^(time|punch|timestamp|createdon|actualtime|entry)$/.test(field.key)
-    );
-    const punches = [];
-    for (const field of timeFields) {
-      const key = field.key;
-      const time = toClock(field.value);
-      if (!time) continue;
-      const keySaysOut = /(clockout|punchout|checkout|exit|lastout|breakend|outtime|logout)/.test(key);
-      const keySaysIn = /(clockin|punchin|checkin|firstin|entryin|intime|arrival|starttime)/.test(key);
-      let explicitlyIn = keySaysIn;
-      let explicitlyOut = keySaysOut;
-      if (!explicitlyIn && !explicitlyOut && /^(time|punch|timestamp|createdon|actualtime|entry)$/.test(key)) {
-        const directionValues = Object.entries(field.owner || {})
-          .filter(([ownerKey]) => directionKeys.test(normalizeKey(ownerKey)))
-          .map(([, value]) => String(value).toLowerCase().replace(/[^a-z]/g, ""));
-        explicitlyIn = directionValues.some(value => /^(in|clockin|punchin|checkin|firstin|entryin)$/.test(value));
-        explicitlyOut = directionValues.some(value => /^(out|clockout|punchout|checkout|lastout|entryout|break)$/.test(value));
-      }
-      punches.push({
-        clockIn: time,
-        explicitlyIn,
-        explicitlyOut
-      });
-    }
-    return punches.length ? { punches } : null;
-  };
-
-  const entries = [];
-  for (const candidate of arrayCandidates) {
-    for (const item of candidate.items) {
-      const parsed = collectEntry(item);
-      if (parsed) {
-        entries.push(parsed);
-      }
-    }
+  // The same punch can appear in more than one list; keep one copy, preferring a known direction.
+  const unique = [];
+  for (const punch of punches.sort((a, b) => a.seconds - b.seconds)) {
+    const existing = unique.find(item => item.seconds === punch.seconds);
+    if (!existing) unique.push(punch);
+    else if (!existing.type && punch.type) Object.assign(existing, punch);
   }
-  const punches = entries.flatMap(entry => entry.punches);
 
-  const remoteClockIn = payload?.data?.remoteclockin;
-  const fallbackEntries = remoteClockIn?.timeEntries;
-  if (!punches.length && Array.isArray(fallbackEntries)) {
-    for (const entry of fallbackEntries) {
-      const parsed = collectEntry(entry);
-      if (parsed) punches.push(...parsed.punches);
-    }
-  }
-  const uniquePunches = punches.filter((punch, index, list) =>
-    list.findIndex(other => other.clockIn === punch.clockIn
-      && other.explicitlyIn === punch.explicitlyIn
-      && other.explicitlyOut === punch.explicitlyOut) === index
-  );
-  const orderedPunches = [...uniquePunches].sort((a, b) => {
-    const toMinutes = value => {
-      const [hours, minutes] = value.split(":").map(Number);
-      return hours * 60 + minutes;
-    };
-    return toMinutes(a.clockIn) - toMinutes(b.clockIn);
-  });
+  // Numeric punch status (0 = in, 1 = out) is used only when every punch has one and the day starts with 0.
+  const hasWordDirections = unique.some(punch => punch.explicit);
+  const useNumeric = !hasWordDirections && unique.length > 0
+    && unique.every(punch => punch.numeric === 0 || punch.numeric === 1)
+    && unique[0].numeric === 0;
+
   let nextType = "in";
-  let workStart = null;
-  let lastOut = null;
-  let workedSeconds = 0;
-  let breakSeconds = 0;
-  let hasExplicitPunchTypes = false;
   let clockedIn = false;
-  let firstClockIn = "";
-  for (const punch of orderedPunches) {
-    let type = punch.explicitlyIn ? "in" : punch.explicitlyOut ? "out" : nextType;
-    if (punch.explicitlyIn || punch.explicitlyOut) hasExplicitPunchTypes = true;
-    if (type === "in" && !firstClockIn) firstClockIn = punch.clockIn;
-    const [hours, minutes] = punch.clockIn.split(":").map(Number);
-    const punchMinute = hours * 60 + minutes;
+  let firstClockIn = null;
+  let lastClockOut = null;
+  let hasExplicitPunchTypes = false;
+  const ordered = [];
+  for (const punch of unique) {
+    let type = punch.type || (useNumeric ? (punch.numeric === 0 ? "in" : "out") : null);
+    if (type) hasExplicitPunchTypes = true;
+    else type = nextType;
     if (type === "in") {
-      if (lastOut !== null) breakSeconds += Math.max(0, punchMinute - lastOut) * 60;
-      if (workStart === null) workStart = punchMinute;
-      lastOut = null;
-      nextType = "out";
+      if (firstClockIn === null) firstClockIn = punch.seconds;
       clockedIn = true;
+      nextType = "out";
     } else {
-      if (workStart !== null) {
-        workedSeconds += Math.max(0, punchMinute - workStart) * 60;
-        workStart = null;
-      }
-      lastOut = punchMinute;
-      nextType = "in";
+      if (firstClockIn !== null) lastClockOut = punch.seconds;
       clockedIn = false;
+      nextType = "in";
     }
+    ordered.push({ seconds: punch.seconds, type });
   }
-  if (!firstClockIn) return { error: "Keka responded, but no clock-in was present in today's attendance data." };
-  const now = new Date();
-  const nowMinute = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60;
-  if (workStart !== null) workedSeconds += Math.max(0, nowMinute - workStart) * 60;
-  else if (lastOut !== null) breakSeconds += Math.max(0, nowMinute - lastOut) * 60;
+  if (firstClockIn === null) return { error: "Keka responded, but no clock-in was present in today's attendance data." };
 
+  const toClock = seconds => `${pad(Math.floor(seconds / 3600))}:${pad(Math.floor(seconds % 3600 / 60))}`;
   return {
-    clockIn: firstClockIn,
-    workedSeconds: orderedPunches.length > 1 ? workedSeconds : undefined,
-    breakSeconds: orderedPunches.length > 1 ? breakSeconds : undefined,
-    punchCount: orderedPunches.length,
+    clockIn: toClock(firstClockIn),
+    clockOut: !clockedIn && lastClockOut !== null ? toClock(lastClockOut) : "",
+    punches: ordered,
+    punchCount: ordered.length,
     hasExplicitPunchTypes,
     clockedIn
   };

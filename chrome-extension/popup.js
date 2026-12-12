@@ -1,8 +1,10 @@
-import { todayISO, currentTimeInput, formatDuration, formatClock, parseTime } from "./js/modules/date-time.js";
+import { todayISO, currentTimeInput, formatDuration, formatClock } from "./js/modules/date-time.js";
 import { repository } from "./js/modules/storage.js";
 import { calculate, targetMinutes, totalBreakMinutes } from "./js/modules/calculator.js";
+import { summarizeAttendance, estimatedExitMinute } from "./js/modules/keka.js";
 
 const $ = id => document.getElementById(id);
+const KEKA_PERMISSION = { permissions: ["scripting"], origins: ["https://walkover.keka.com/*"] };
 let activeDate = todayISO();
 let activeDay = null;
 let viewDate = todayISO();
@@ -13,6 +15,21 @@ let activeMode = "view";
 
 function showNotice(message = "") {
   $("notice").textContent = message;
+}
+
+function clampInteger(value, min, max, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
+}
+
+// Punch times are shown to the minute, as Keka shows them.
+function clockText(seconds, date) {
+  return formatClock(Math.floor(seconds / 60), date);
+}
+
+// Estimates round up, so they never suggest leaving before the target is met.
+function exitText(minutes, date) {
+  return formatClock(Math.ceil(minutes - 1e-9), date);
 }
 
 function saveActive() {
@@ -32,11 +49,6 @@ function saveActive() {
   }
   showNotice(saved ? "" : "Could not save. Extension storage may be unavailable or full.");
   return saved;
-}
-
-function clampInteger(value, min, max, fallback) {
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : fallback;
 }
 
 function loadDate(date) {
@@ -82,24 +94,42 @@ function renderBreaks() {
 
 function render() {
   if (!activeDay) return;
-  const result = calculate(activeDay, repository.settings());
-  const fmt = formatDuration;
+  const today = todayISO();
+  if (today !== viewDate) {
+    // The popup stayed open past midnight: Live now refers to the new day.
+    viewDate = today;
+    if (kekaFetchResult?.date !== viewDate) kekaFetchResult = null;
+  }
   $("liveClock").textContent = new Intl.DateTimeFormat(undefined, {
     hour: "2-digit", minute: "2-digit", second: "2-digit"
   }).format(new Date());
-  if (activeMode === "custom") {
-    $("elapsedValue").textContent = fmt(result.netSec);
-    $("remainingValue").textContent = fmt(result.remainingSec);
-    const exitMinute = result.completed ? result.endMin : result.estimatedExitMin;
-    $("exitValue").textContent = exitMinute === null ? "—" : formatClock(exitMinute, activeDay.date);
-    $("elapsedHint").textContent = result.hasStart
-      ? `${fmt(result.rawElapsedSec)} elapsed · ${fmt(result.breakMin * 60)} break`
-      : "Enter a start time";
-    $("remainingHint").textContent = result.remainingSec === 0 ? "Target reached" : "Until your target";
-    $("exitHint").textContent = result.completed ? "Recorded end time" : result.hasStart ? "Includes logged breaks" : "Enter a start time";
-  }
-  $("breakTotal").textContent = fmt(totalBreakMinutes(activeDay) * 60, true);
   renderKekaView();
+  if (activeMode === "custom") renderCustomView();
+}
+
+function renderCustomView() {
+  const result = calculate(activeDay, repository.settings());
+  const fmt = formatDuration;
+  $("elapsedValue").textContent = fmt(result.netSec);
+  $("remainingValue").textContent = fmt(result.remainingSec);
+  $("exitLabel").textContent = result.completed ? "Clock-out" : "Estimated exit";
+  const exitMinute = result.completed ? result.endMin : result.estimatedExitMin;
+  $("exitValue").textContent = exitMinute === null ? "—" : formatClock(exitMinute, activeDay.date);
+  $("elapsedHint").textContent = result.hasStart
+    ? `${fmt(result.rawElapsedSec)} elapsed · ${fmt(result.breakMin * 60)} break`
+    : "Enter a start time";
+  $("remainingHint").textContent = !result.hasStart
+    ? "Until your target"
+    : result.remainingSec === 0 ? "Target reached" : `${fmt(result.targetSec, true)} target`;
+  $("exitHint").textContent = result.completed
+    ? "Recorded end time"
+    : result.hasStart ? (result.breakMin ? "Includes logged breaks" : "Assumes no breaks") : "Enter a start time";
+  $("breakTotal").textContent = fmt(totalBreakMinutes(activeDay) * 60, true);
+
+  const percent = Math.round(result.percent);
+  $("progressPercent").textContent = `${percent}%`;
+  $("progressFill").style.width = `${result.percent}%`;
+  $("progressBar").setAttribute("aria-valuenow", String(percent));
 
   $("leaveNowTitle").textContent = result.completed ? "Recorded shift result" : "If you leave now";
   if (!result.hasStart) {
@@ -116,60 +146,77 @@ function render() {
   }
 }
 
+// The Live tab always uses today's target from Custom, whichever date Custom is showing.
+function liveTargetMinutes() {
+  const day = activeDay && activeDate === viewDate
+    ? activeDay
+    : repository.getDay(viewDate) || { target: repository.settings().target || "8", customHours: 8, customMinutes: 0, halfDay: "full" };
+  return targetMinutes(day);
+}
+
+function currentKekaSummary() {
+  const record = kekaFetchResult?.date === viewDate && !kekaFetchResult.error ? kekaFetchResult : null;
+  return record ? summarizeAttendance(record) : null;
+}
+
 function renderKekaView() {
-  const record = kekaFetchResult?.date === viewDate && !kekaFetchResult.error
-    ? kekaFetchResult
-    : null;
-  $("kekaClockInValue").textContent = record ? formatClock(parseTime(record.clockIn), viewDate) : "—";
-  if (!record) {
-    if (activeMode === "view") {
-      $("elapsedValue").textContent = "--:--:--";
-      $("remainingValue").textContent = "--:--:--";
-      $("exitValue").textContent = "—";
-      $("elapsedHint").textContent = "Waiting for Keka clock-in";
-      $("remainingHint").textContent = "Until an 8-hour target";
-      $("exitHint").textContent = "Based on Keka attendance";
-    }
-    return;
-  }
-
-  const startMinute = parseTime(record.clockIn);
-  if (startMinute === null) {
-    $("kekaClockInValue").textContent = "—";
-    showKekaStatus("Keka returned an invalid clock-in time. Refresh and try again.");
-    return;
-  }
-  const result = calculate({
-    date: viewDate,
-    startTime: record.clockIn,
-    endTime: "",
-    target: activeDay?.target || repository.settings().target || "8",
-    customHours: activeDay?.customHours ?? 8,
-    customMinutes: activeDay?.customMinutes ?? 0,
-    halfDay: activeDay?.halfDay || "full",
-    breaks: []
-  }, { includeBreaks: true });
-
+  const summary = currentKekaSummary();
+  $("kekaClockInValue").textContent = summary ? clockText(summary.clockInSec, viewDate) : "—";
+  $("kekaClockOutValue").textContent = summary && !summary.clockedIn && summary.clockOutSec !== null
+    ? clockText(summary.clockOutSec, viewDate)
+    : "—";
   if (activeMode !== "view") return;
-  const targetSec = targetMinutes(activeDay) * 60;
-  const workedSec = Number.isFinite(record.workedSeconds) ? record.workedSeconds : result.rawElapsedSec;
-  const remainingSec = Math.max(0, targetSec - workedSec);
-  const breakSec = Number.isFinite(record.breakSeconds) ? record.breakSeconds : null;
-  const estimatedExitMin = startMinute + targetSec / 60 + (breakSec || 0) / 60;
-  $("elapsedValue").textContent = formatDuration(workedSec);
-  $("remainingValue").textContent = formatDuration(remainingSec);
-  $("exitValue").textContent = formatClock(estimatedExitMin, viewDate);
+
+  const fmt = formatDuration;
+  const targetMin = liveTargetMinutes();
+  const targetLabel = `${fmt(targetMin * 60, true)} target`;
+  if (!summary) {
+    $("elapsedValue").textContent = "--:--:--";
+    $("remainingValue").textContent = "--:--:--";
+    $("exitLabel").textContent = "Estimated exit";
+    $("exitValue").textContent = "—";
+    $("elapsedHint").textContent = "Waiting for Keka clock-in";
+    $("remainingHint").textContent = targetLabel;
+    $("exitHint").textContent = "Based on Keka attendance";
+    return;
+  }
+
+  const workedSec = summary.workedSec;
+  const remainingSec = workedSec === null ? null : Math.max(0, targetMin * 60 - workedSec);
+  const breakSec = summary.breakSec;
+  $("elapsedValue").textContent = workedSec === null ? "--:--:--" : fmt(workedSec);
+  $("remainingValue").textContent = remainingSec === null ? "--:--:--" : fmt(remainingSec);
   $("elapsedHint").textContent = breakSec === null
     ? "Since clock-in · break punches unavailable"
-    : `${formatDuration(breakSec, true)} break taken`;
-  $("remainingHint").textContent = "";
-  $("exitHint").textContent = breakSec === null
-    ? `${targetMinutes(activeDay) / 60}h target · breaks unavailable`
-    : `Includes ${formatDuration(breakSec, true)} break`;
+    : breakSec > 0 ? `${fmt(breakSec, true)} break taken` : "No breaks taken";
+  $("remainingHint").textContent = remainingSec === 0 ? "Target reached" : targetLabel;
+
+  if (summary.clockedIn) {
+    $("exitLabel").textContent = "Estimated exit";
+    $("exitValue").textContent = exitText(estimatedExitMinute(summary, targetMin), viewDate);
+    $("exitHint").textContent = breakSec === null
+      ? "Breaks unavailable"
+      : breakSec > 0 ? `Includes ${fmt(breakSec, true)} break` : "Assumes no breaks";
+  } else {
+    $("exitLabel").textContent = "Clocked out";
+    $("exitValue").textContent = summary.clockOutSec === null ? "—" : clockText(summary.clockOutSec, viewDate);
+    $("exitHint").textContent = remainingSec === null
+      ? "From Keka attendance"
+      : remainingSec > 0 ? `${fmt(remainingSec, true)} short of target` : "Target complete";
+  }
 }
 
 function showKekaStatus(message) {
   $("kekaStatus").textContent = message;
+}
+
+function attendanceStatus(record) {
+  const summary = summarizeAttendance(record);
+  if (!summary) return "Keka returned an invalid clock-in time. Refresh and try again.";
+  const updated = Number.isFinite(record.fetchedAt)
+    ? ` · updated ${new Date(record.fetchedAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : "";
+  return `${summary.clockedIn ? "Clocked in" : "Clocked out"} on Keka${updated}`;
 }
 
 function getExtensionApi() {
@@ -190,8 +237,8 @@ function withTimeout(promise, timeoutMs, message) {
 function restoreKekaResult(result) {
   kekaFetchResult = result?.date === viewDate ? result : null;
   if (kekaFetchResult?.error) showKekaStatus(kekaFetchResult.error);
-  else if (kekaFetchResult?.clockIn) showKekaStatus("Clock-in loaded from Keka.");
-  renderKekaView();
+  else if (kekaFetchResult?.clockIn) showKekaStatus(attendanceStatus(kekaFetchResult));
+  render();
 }
 
 async function restoreKekaFetch() {
@@ -203,9 +250,9 @@ async function restoreKekaFetch() {
   try {
     const { lastKekaClockInFetch } = await api.storage.local.get("lastKekaClockInFetch");
     restoreKekaResult(lastKekaClockInFetch);
-    const permissionRequest = { permissions: ["scripting"], origins: ["https://walkover.keka.com/*"] };
-    if (await api.permissions.contains(permissionRequest)) {
-      await fetchKekaClockIn(false);
+    if (await api.permissions.contains(KEKA_PERMISSION)) {
+      // Refresh quietly from an open Keka tab; only the button opens a new tab.
+      await fetchKekaClockIn({ requestPermission: false, openTab: false });
     } else if (!kekaFetchResult) {
       showKekaStatus("Connect to Keka to fetch attendance automatically.");
     }
@@ -215,52 +262,58 @@ async function restoreKekaFetch() {
   }
 }
 
-function fetchKekaClockIn(requestPermission = true) {
+function fetchKekaClockIn(options) {
   if (kekaFetchPromise) return kekaFetchPromise;
-  kekaFetchPromise = performKekaFetch(requestPermission).finally(() => {
+  kekaFetchPromise = performKekaFetch(options).finally(() => {
     kekaFetchPromise = null;
   });
   return kekaFetchPromise;
 }
 
-async function performKekaFetch(requestPermission) {
+async function performKekaFetch({ requestPermission, openTab }) {
   const button = $("fetchKekaBtn");
   const requestedDate = viewDate;
-  const originalLabel = button.textContent;
+  const hadResult = Boolean(kekaFetchResult && !kekaFetchResult.error);
   button.disabled = true;
-  button.textContent = "Connecting…";
-  showKekaStatus("Opening Keka attendance and reading today's clock-in…");
+  button.textContent = "Refreshing…";
+  if (openTab) showKekaStatus("Opening Keka attendance and reading today's punches…");
+  else if (!hadResult) showKekaStatus("Checking Keka for today's attendance…");
   try {
     const api = getExtensionApi();
     if (!api) {
       showKekaStatus("Open Work Hour Calculator from Chrome's Extensions menu to connect to Keka.");
       return;
     }
-    const origin = "https://walkover.keka.com/*";
-    const permissionRequest = { permissions: ["scripting"], origins: [origin] };
     const permitted = requestPermission
-      ? await api.permissions.request(permissionRequest)
-      : await api.permissions.contains(permissionRequest);
+      ? await api.permissions.request(KEKA_PERMISSION)
+      : await api.permissions.contains(KEKA_PERMISSION);
     if (!permitted) {
       showKekaStatus("Keka access was not allowed. Grant access to fetch here, or use Custom.");
       return;
     }
     const result = await withTimeout(api.runtime.sendMessage({
       type: "fetch-keka-clock-in",
-      date: requestedDate
+      date: requestedDate,
+      openTab
     }), 45000, "Keka is taking too long to respond. Keep its Attendance Logs page open and try again.");
-    if (!result?.ok) {
+    if (result?.ok) {
+      restoreKekaResult(result);
+      if (result.warning) showKekaStatus(result.warning);
+    } else if (result?.skipped) {
+      if (kekaFetchResult?.error) showKekaStatus(kekaFetchResult.error);
+      else if (kekaFetchResult) showKekaStatus(attendanceStatus(kekaFetchResult));
+      else showKekaStatus("Open Keka in a tab, or click Connect / refresh Keka.");
+    } else if (result?.kept && hadResult) {
+      showKekaStatus(`${result.error} Showing the last reading.`);
+    } else {
       restoreKekaResult(result || { date: requestedDate, error: "Could not read the Keka attendance page." });
-      return;
     }
-    restoreKekaResult(result);
-    if (result.warning) showKekaStatus(result.warning);
   } catch (error) {
-    console.error("Could not fetch the Keka clock-in:", error);
+    console.error("Could not fetch the Keka attendance:", error);
     showKekaStatus(error instanceof Error ? error.message : "Could not connect to Keka. Open its attendance page and try again.");
   } finally {
     button.disabled = false;
-    button.textContent = originalLabel;
+    button.textContent = "Connect / refresh Keka";
   }
 }
 
@@ -339,7 +392,7 @@ function bindEvents() {
     $("endTime").value = currentTimeInput();
     updateDay();
   });
-  $("fetchKekaBtn").addEventListener("click", () => fetchKekaClockIn(true));
+  $("fetchKekaBtn").addEventListener("click", () => fetchKekaClockIn({ requestPermission: true, openTab: true }));
   const api = getExtensionApi();
   api?.storage?.onChanged?.addListener((changes, areaName) => {
     if (areaName === "local" && changes.lastKekaClockInFetch) {
